@@ -1,0 +1,563 @@
+<!DOCTYPE html>
+<html>
+
+<html>
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>14 - FINAL</title>
+
+  <style>
+    
+  </style>
+
+  
+</head>
+<body>
+  <!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Sneeze Simulation</title>
+  <style>
+    body { margin: 0; overflow: hidden; }
+  </style>
+</head>
+<body>
+  <!-- Load libraries FIRST -->
+  <script src="https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/dat.gui@0.7.9/build/dat.gui.min.js"></script>
+
+  <!-- Then your simulation code -->
+  <script src="three_particle_sim.js"></script>
+</body>
+</html>
+
+  <script>
+    // ========================================================
+// SCENE SETUP — all units in METERS
+// ========================================================
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(
+  50,
+  innerWidth / innerHeight,
+  0.01,
+  50,
+);
+camera.position.set(1, 1.3, 3);
+camera.lookAt(1, 0.8, 0);
+
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setSize(innerWidth, innerHeight);
+renderer.setClearColor(0x808080, 1);
+document.body.appendChild(renderer.domElement);
+
+scene.add(new THREE.AmbientLight(0xffffff, 1));
+const light = new THREE.DirectionalLight(0xffffff, 1);
+light.position.set(1, 2, 2);
+scene.add(light);
+
+// Ground
+const ground = new THREE.Mesh(
+  new THREE.PlaneGeometry(15, 15),
+  new THREE.MeshStandardMaterial({ color: 0x333333, roughness: 0.9 }),
+);
+ground.rotation.x = -Math.PI / 2;
+scene.add(ground);
+
+// ========================================================
+// FURTHEST LANDING MARKER (still shows +X as before)
+// ========================================================
+const markerGeo = new THREE.BufferGeometry().setFromPoints([
+  new THREE.Vector3(0, 0.002, -0.2),
+  new THREE.Vector3(0, 0.002, 0.2),
+]);
+const markerLine = new THREE.Line(
+  markerGeo,
+  new THREE.LineBasicMaterial({ color: 0xdd2222, linewidth: 2 }),
+);
+markerLine.visible = false;
+scene.add(markerLine);
+
+// HUD overlay (existing +X display)
+const hud = document.createElement('div');
+hud.style.cssText = `
+  position: fixed; bottom: 24px; left: 30%; transform: translateX(-50%);
+  font: bold 20px monospace; color: #dd2222; background: rgba(255,255,255,0.5);
+  padding: 8px 18px; border-radius: 6px; pointer-events: none; z-index: 10;
+`;
+hud.textContent = '';
+document.body.appendChild(hud);
+
+// Side panel for extra landing stats  [NEW]
+const hudSide = document.createElement('div');
+hudSide.style.cssText = `
+  position: fixed; top: 24px; left: 24px;
+  font: bold 16px monospace; color: #ffffff; background: rgba(0,0,0,0.35);
+  padding: 10px 12px; border-radius: 6px; pointer-events: none; z-index: 10;
+  line-height: 1.35;
+  min-width: 260px;
+`;
+hudSide.textContent = '';
+document.body.appendChild(hudSide);
+
+let furthestLandingX = 0;
+
+// New tracking values  [NEW]
+let furthestLandingNegX = 0; // most negative x (will be <= 0)
+let furthestLandingAbsZ = 0; // max |z|
+
+function updateLandingSideHud() {
+  // Show even before anything lands (will read 0.00)
+  hudSide.innerHTML =
+    `Furthest -X landing: ${furthestLandingNegX.toFixed(2)} m<br/>` +
+    `Furthest |Z| landing: ${furthestLandingAbsZ.toFixed(2)} m`;
+}
+
+function updateFurthestMarker() {
+  if (furthestLandingX <= 0) return;
+  const worldX = furthestLandingX + gaussianCloud.position.x;
+  markerLine.position.x = worldX;
+  markerLine.visible = true;
+  hud.textContent = `Furthest landing: ${furthestLandingX.toFixed(2)} m`;
+}
+
+// initialize side HUD once  [NEW]
+updateLandingSideHud();
+
+// ========================================================
+// RANDOM DISTRIBUTIONS
+// ========================================================
+function randomNormal(mean = 0, std = 1) {
+  let u1;
+  do {
+    u1 = Math.random();
+  } while (u1 === 0);
+  const u2 = Math.random();
+  return mean + std * Math.sqrt(-2 * Math.log(u1)) * Math.cos(2 * Math.PI * u2);
+}
+
+function randomLogNormal(geometricMean, geometricStdDev) {
+  const mu = Math.log(geometricMean);
+  const sigma = Math.log(geometricStdDev);
+  return Math.exp(randomNormal(mu, sigma));
+}
+
+// ========================================================
+// BIMODAL DROPLET SIZE DISTRIBUTION
+// Han et al. (2013) J. R. Soc. Interface 10: 20130560
+//
+//   Mode 1 (small): GMD = 72.0 μm,  GSD = 1.5  (~82% by count)
+//   Mode 2 (large): GMD = 386.2 μm, GSD = 1.8  (~18% by count)
+// ========================================================
+const count = 2000;
+const SMALL_MODE_FRACTION = 0.82;
+
+function generateDropletDiameter() {
+  if (Math.random() < SMALL_MODE_FRACTION) {
+    return randomLogNormal(72.0, 1.5);
+  } else {
+    return randomLogNormal(386.2, 1.8);
+  }
+}
+
+// ========================================================
+// PARTICLE GEOMETRY — with per-particle sizing
+// ========================================================
+function generateGaussianPoints(count = 2000, std = 0.02) {
+  const positions = new Float32Array(count * 3);
+  for (let i = 0; i < count; i++) {
+    positions[i * 3] = randomNormal(0, std);
+    positions[i * 3 + 1] = randomNormal(0, std * 0.5);
+    positions[i * 3 + 2] = randomNormal(0, std);
+  }
+  return positions;
+}
+
+// Visual size mapping: physical diameter (μm) → point size
+const MIN_POINT_SIZE = 0.002;
+const MAX_POINT_SIZE = 0.015;
+const LOG_MIN = Math.log(20);
+const LOG_MAX = Math.log(1000);
+
+function diameterToPointSize(diam_um) {
+  const t = (Math.log(Math.max(diam_um, 20)) - LOG_MIN) / (LOG_MAX - LOG_MIN);
+  const clamped = Math.max(0, Math.min(1, t));
+  return MIN_POINT_SIZE + clamped * (MAX_POINT_SIZE - MIN_POINT_SIZE);
+}
+
+const gaussianGeo = new THREE.BufferGeometry();
+gaussianGeo.setAttribute(
+  'position',
+  new THREE.BufferAttribute(generateGaussianPoints(), 3),
+);
+
+// Per-particle size buffer
+const sizes = new Float32Array(count);
+gaussianGeo.setAttribute('size', new THREE.BufferAttribute(sizes, 1));
+
+// Custom shader material that reads the per-particle 'size' attribute
+const gaussianMat = new THREE.ShaderMaterial({
+  uniforms: {
+    color: { value: new THREE.Color(0x39ff14) },
+  },
+  vertexShader: `
+    attribute float size;
+    void main() {
+      vec4 mvPosition = modelViewMatrix * vec4(position, 1.0);
+      gl_PointSize = size * (400.0 / -mvPosition.z);
+      gl_Position = projectionMatrix * mvPosition;
+    }
+  `,
+  fragmentShader: `
+    uniform vec3 color;
+    void main() {
+      float dist = length(gl_PointCoord - vec2(0.5));
+      if (dist > 0.5) discard;
+      float alpha = 1.0 - smoothstep(0.35, 0.5, dist);
+      gl_FragColor = vec4(color, alpha);
+    }
+  `,
+  transparent: true,
+  depthWrite: false,
+});
+
+const gaussianCloud = new THREE.Points(gaussianGeo, gaussianMat);
+gaussianCloud.position.set(0, 1.6, 0);
+scene.add(gaussianCloud);
+
+const originalPositions = gaussianGeo.attributes.position.array.slice();
+
+// ========================================================
+// PHYSICS CONSTANTS (SI)
+// ========================================================
+const rho_water = 1000;
+const rho_air = 1.204;
+const mu_air = 1.81e-5;
+const g = 9.81;
+
+const sneezeSpeed = 3;
+const sneezeDir = new THREE.Vector3(1, 0.3, 0).normalize();
+
+// ========================================================
+// SCHILLER-NAUMANN DRAG
+// ========================================================
+const dropletDiameters = [];
+const dropletRadii = [];
+const dropletMasses = [];
+
+function initDroplet(i) {
+  const diam_um = generateDropletDiameter();
+  dropletDiameters[i] = diam_um;
+
+  const d = diam_um * 1e-6;
+  const r = d / 2;
+  dropletRadii[i] = r;
+
+  const volume = (4 / 3) * Math.PI * r * r * r;
+  dropletMasses[i] = volume * rho_water;
+
+  // Set visual size
+  sizes[i] = diameterToPointSize(diam_um);
+  gaussianGeo.attributes.size.needsUpdate = true;
+}
+
+for (let i = 0; i < count; i++) {
+  initDroplet(i);
+}
+
+// ========================================================
+// VENTILATION / BACKGROUND AIRFLOW
+// ========================================================
+const ventilation = new THREE.Vector3(0.05, 0, 0);
+
+// ========================================================
+// dat.GUI — INTERACTIVE CONTROLS
+// ========================================================
+const ventParams = {
+  'Vent Speed (m/s)': 0.05,
+  'Vent Angle (°)': 0,
+};
+
+const sourceParams = {
+  'Source Height (m)': 1.6,
+};
+
+const cameraParams = {
+  Zoom: 3.0,
+};
+
+function updateVentilationVector() {
+  const speed = ventParams['Vent Speed (m/s)'];
+  const angle = ventParams['Vent Angle (°)'] * (Math.PI / 180);
+
+  ventilation.set(speed * Math.cos(angle), 0, speed * Math.sin(angle));
+}
+
+function updateSourceHeight() {
+  gaussianCloud.position.y = sourceParams['Source Height (m)'];
+}
+
+function updateCameraZoom() {
+  const z = cameraParams['Zoom'];
+  camera.position.set(1, 1.3, z);
+  camera.lookAt(1, 0.8, 0);
+}
+
+const gui = new dat.GUI({ width: 300 });
+
+// — Ventilation folder —
+const ventFolder = gui.addFolder('Ventilation');
+
+ventFolder
+  .add(ventParams, 'Vent Speed (m/s)', 0, 0.5, 0.01)
+  .name('Speed (m/s)')
+  .onChange(updateVentilationVector);
+
+ventFolder
+  .add(ventParams, 'Vent Angle (°)', 0, 360, 1)
+  .name('Horiz. Angle (°)')
+  .onChange(updateVentilationVector);
+
+ventFolder.open();
+
+// — Source Height folder —
+const sourceFolder = gui.addFolder('Source Height');
+
+sourceFolder
+  .add(sourceParams, 'Source Height (m)', 0.3, 2.0, 0.05)
+  .name('Height (m)')
+  .onChange(updateSourceHeight);
+
+sourceFolder.open();
+
+// — Camera folder —
+const cameraFolder = gui.addFolder('Camera');
+
+cameraFolder
+  .add(cameraParams, 'Zoom', 2.3, 8.0, 0.1)
+  .name('Zoom')
+  .onChange(updateCameraZoom);
+
+cameraFolder.open();
+
+// ========================================================
+// VELOCITY GENERATION — conical spread with per-droplet variation
+// ========================================================
+function generateInitialVelocity() {
+  const coneHalfAngle = 15 * (Math.PI / 180);
+  const theta = Math.acos(1 - Math.random() * (1 - Math.cos(coneHalfAngle)));
+  const phi = Math.random() * 2 * Math.PI;
+
+  const localX = Math.cos(theta);
+  const localY = Math.sin(theta) * Math.sin(phi);
+  const localZ = Math.sin(theta) * Math.cos(phi);
+
+  const from = new THREE.Vector3(1, 0, 0);
+  const quat = new THREE.Quaternion().setFromUnitVectors(from, sneezeDir);
+  const dir = new THREE.Vector3(localX, localY, localZ).applyQuaternion(quat);
+
+  const speedVariation = sneezeSpeed * (0.8 + Math.random() * 0.4);
+  dir.multiplyScalar(speedVariation);
+
+  dir.x += randomNormal(0, 0.3);
+  dir.y += randomNormal(0, 0.3);
+  dir.z += randomNormal(0, 0.3);
+
+  return dir;
+}
+
+// ========================================================
+// PER-PARTICLE STATE
+// ========================================================
+const positions = gaussianGeo.attributes.position.array;
+
+const velocities = [];
+
+for (let i = 0; i < count; i++) {
+  velocities.push(generateInitialVelocity());
+}
+
+const active = new Uint8Array(count);
+active.fill(1);
+let activeCount = count;
+
+const groundY = 0.002;
+
+let simulationRunning = true;
+
+// ========================================================
+// RESET ON CLICK
+// ========================================================
+let animationFrameId = null;
+
+window.addEventListener('click', (e) => {
+  // Don't reset when clicking on the dat.GUI panel
+  if (e.target.closest('.dg')) return;
+
+  activeCount = count;
+
+  furthestLandingX = 0;
+  furthestLandingNegX = 0; // [NEW]
+  furthestLandingAbsZ = 0; // [NEW]
+  updateLandingSideHud(); // [NEW]
+
+  markerLine.visible = false;
+  hud.textContent = '';
+
+  // Apply the current source height on reset
+  gaussianCloud.position.y = sourceParams['Source Height (m)'];
+
+  for (let i = 0; i < count; i++) {
+    positions[i * 3] = originalPositions[i * 3];
+    positions[i * 3 + 1] = originalPositions[i * 3 + 1];
+    positions[i * 3 + 2] = originalPositions[i * 3 + 2];
+
+    velocities[i] = generateInitialVelocity();
+    initDroplet(i);
+
+    active[i] = 1;
+  }
+
+  gaussianGeo.attributes.position.needsUpdate = true;
+
+  if (animationFrameId) cancelAnimationFrame(animationFrameId);
+  last = performance.now();
+  simulationRunning = true;
+  animate(performance.now());
+});
+
+// ========================================================
+// PHYSCIS ENGINE
+// ========================================================
+function updateParticles(dt) {
+  const maxStep = 0.005;
+  let remaining = dt;
+  while (remaining > 0) {
+    const step = Math.min(remaining, maxStep);
+    remaining -= step;
+
+    for (let i = 0; i < count; i++) {
+      if (!active[i]) continue;
+
+      // Relative velocity: droplet minus background air
+      const relVx = velocities[i].x - ventilation.x;
+      const relVy = velocities[i].y - ventilation.y;
+      const relVz = velocities[i].z - ventilation.z;
+      const relSpeed = Math.sqrt(relVx * relVx + relVy * relVy + relVz * relVz);
+
+      if (relSpeed > 1e-10) {
+        const d = dropletRadii[i] * 2;
+        const mass = dropletMasses[i];
+
+        // Re based on relative velocity
+        const Re = (rho_air * relSpeed * d) / mu_air;
+
+        const dragMag =
+          3 *
+          Math.PI *
+          mu_air *
+          d *
+          relSpeed *
+          (1 + 0.15 * Math.pow(Re, 0.687));
+
+        const dragAccel = dragMag / mass;
+
+        const maxDecel = relSpeed / step;
+        const clampedDecel = Math.min(dragAccel, maxDecel);
+
+        // Drag opposes RELATIVE velocity
+        const invRelSpeed = 1 / relSpeed;
+        const ax = -(clampedDecel * relVx * invRelSpeed);
+        const ay = -(clampedDecel * relVy * invRelSpeed) - g;
+        const az = -(clampedDecel * relVz * invRelSpeed);
+
+        velocities[i].x += ax * step;
+        velocities[i].y += ay * step;
+        velocities[i].z += az * step;
+      } else {
+        velocities[i].y -= g * step;
+      }
+
+      positions[i * 3] += velocities[i].x * step;
+      positions[i * 3 + 1] += velocities[i].y * step;
+      positions[i * 3 + 2] += velocities[i].z * step;
+
+      const py = positions[i * 3 + 1] + gaussianCloud.position.y;
+
+      if (py <= groundY) {
+        positions[i * 3 + 1] = groundY - gaussianCloud.position.y;
+        active[i] = 0;
+        activeCount--;
+
+        const landingX = positions[i * 3];
+        const landingZ = positions[i * 3 + 2];
+
+        // +X (existing behavior)
+        if (landingX > furthestLandingX) {
+          furthestLandingX = landingX;
+          updateFurthestMarker();
+        }
+
+        // -X (new)
+        if (landingX < furthestLandingNegX) {
+          furthestLandingNegX = landingX;
+          updateLandingSideHud();
+        }
+
+        // +/-Z (new: furthest magnitude)
+        const absZ = Math.abs(landingZ);
+        if (absZ > furthestLandingAbsZ) {
+          furthestLandingAbsZ = absZ;
+          updateLandingSideHud();
+        }
+      }
+    }
+  }
+
+  gaussianGeo.attributes.position.needsUpdate = true;
+}
+
+// ========================================================
+// ANIMATION LOOP
+// ========================================================
+let last = performance.now();
+
+function animate(now) {
+  if (simulationRunning) {
+    animationFrameId = requestAnimationFrame(animate);
+  }
+
+  const dt = Math.min((now - last) / 1000, 0.05);
+  last = now;
+
+  if (simulationRunning) {
+    updateParticles(dt);
+
+    if (activeCount <= 0) {
+      simulationRunning = false;
+      console.log(
+        `All particles deposited. Furthest landing: ${furthestLandingX.toFixed(3)} m`,
+      );
+      hud.textContent = `✓ Furthest landing: ${furthestLandingX.toFixed(2)} m`;
+
+      // make sure side HUD shows final values
+      updateLandingSideHud();
+    }
+  }
+
+  renderer.render(scene, camera);
+}
+
+animate(performance.now());
+
+window.addEventListener('resize', () => {
+  camera.aspect = innerWidth / innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+});
+
+  </script>
+</body>
+</html>
